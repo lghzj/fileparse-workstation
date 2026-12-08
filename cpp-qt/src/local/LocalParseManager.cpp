@@ -242,9 +242,13 @@ bool LocalParseManager::ensureDatabase(QString *errorMessage) {
 }
 
 bool LocalParseManager::ensureRunner(QString *errorMessage) {
-    if (!runnerScriptPath_.isEmpty()) {
+    // “重置本地存储”会删除 local-parse 目录（含运行器脚本），但本对象还缓存着
+    // 旧路径；必须校验文件仍然存在，否则重启解析后会一直报 local_runner.py
+    // 不存在（can't open file ... [Errno 2]）。
+    if (!runnerScriptPath_.isEmpty() && QFileInfo::exists(runnerScriptPath_)) {
         return true;
     }
+    runnerScriptPath_.clear();
     return LocalPluginRunner::installRunnerScript(&runnerScriptPath_, errorMessage);
 }
 
