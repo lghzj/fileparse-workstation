@@ -13,8 +13,8 @@ struct AccessSamplingConfig {
     QString timeColumn;
     int intervalHours = 0;
     QString strategy;
-    QString matchColumn;
-    QJsonValue matchValue;
+    QString valueColumn;
+    QJsonValue value;
     QString resetColumn;
     QJsonValue resetValue;
 

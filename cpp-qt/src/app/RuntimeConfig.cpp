@@ -6,8 +6,8 @@ AccessSamplingConfig AccessSamplingConfig::fromJson(const QJsonObject &object) {
     config.timeColumn = object.value("timeColumn").toString().trimmed();
     config.intervalHours = object.value("intervalHours").toInt(0);
     config.strategy = object.value("strategy").toString().trimmed();
-    config.matchColumn = object.value("matchColumn").toString().trimmed();
-    config.matchValue = object.value("matchValue");
+    config.valueColumn = object.value("valueColumn").toString().trimmed();
+    config.value = object.value("value");
     config.resetColumn = object.value("resetColumn").toString().trimmed();
     config.resetValue = object.value("resetValue");
     return config;
@@ -19,9 +19,9 @@ QJsonObject AccessSamplingConfig::toJson() const {
     object["timeColumn"] = timeColumn;
     object["intervalHours"] = intervalHours;
     object["strategy"] = strategy;
-    if (!matchColumn.isEmpty()) {
-        object["matchColumn"] = matchColumn;
-        object["matchValue"] = matchValue;
+    if (!valueColumn.isEmpty()) {
+        object["valueColumn"] = valueColumn;
+        object["value"] = value;
     }
     if (!resetColumn.isEmpty()) {
         object["resetColumn"] = resetColumn;
@@ -42,17 +42,17 @@ bool AccessSamplingConfig::isValid(QString *errorMessage) const {
         if (errorMessage) *errorMessage = "accessRule.sampling.intervalHours must be greater than zero";
         return false;
     }
-    if (strategy != "last" && strategy != "segment_interval_last_match") {
-        if (errorMessage) *errorMessage = "accessRule.sampling.strategy currently supports only last or segment_interval_last_match";
+    if (strategy != "last" && strategy != "interval_last_by_value") {
+        if (errorMessage) *errorMessage = "accessRule.sampling.strategy currently supports only last or interval_last_by_value";
         return false;
     }
-    if (strategy == "segment_interval_last_match") {
-        if (matchColumn.trimmed().isEmpty()) {
-            if (errorMessage) *errorMessage = "accessRule.sampling.matchColumn is required for segment_interval_last_match";
+    if (strategy == "interval_last_by_value") {
+        if (valueColumn.trimmed().isEmpty()) {
+            if (errorMessage) *errorMessage = "accessRule.sampling.valueColumn is required for interval_last_by_value";
             return false;
         }
-        if (matchValue.isUndefined() || matchValue.isNull()) {
-            if (errorMessage) *errorMessage = "accessRule.sampling.matchValue is required for segment_interval_last_match";
+        if (value.isUndefined() || value.isNull()) {
+            if (errorMessage) *errorMessage = "accessRule.sampling.value is required for interval_last_by_value";
             return false;
         }
         if (!resetColumn.trimmed().isEmpty() && (resetValue.isUndefined() || resetValue.isNull())) {
@@ -60,8 +60,8 @@ bool AccessSamplingConfig::isValid(QString *errorMessage) const {
             return false;
         }
     }
-    if (strategy == "last" && (!matchColumn.trimmed().isEmpty() || !resetColumn.trimmed().isEmpty())) {
-        if (errorMessage) *errorMessage = "accessRule.sampling match/reset columns require segment_interval_last_match";
+    if (strategy == "last" && (!valueColumn.trimmed().isEmpty() || !resetColumn.trimmed().isEmpty())) {
+        if (errorMessage) *errorMessage = "accessRule.sampling value/reset columns require interval_last_by_value";
         return false;
     }
     return true;

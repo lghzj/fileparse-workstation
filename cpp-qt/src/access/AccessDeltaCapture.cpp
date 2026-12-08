@@ -380,9 +380,9 @@ bool AccessDeltaCapture::validateRuleAgainstSchema(const AccessRuleConfig &rule,
         *errorMessage = QString("sampling time column not found table=%1 column=%2").arg(rule.tableName, rule.sampling.timeColumn);
         return false;
     }
-    if (rule.sampling.enabled && rule.sampling.strategy == "segment_interval_last_match") {
-        if (!columns.contains(rule.sampling.matchColumn, Qt::CaseInsensitive)) {
-            *errorMessage = QString("sampling match column not found table=%1 column=%2").arg(rule.tableName, rule.sampling.matchColumn);
+    if (rule.sampling.enabled && rule.sampling.strategy == "interval_last_by_value") {
+        if (!columns.contains(rule.sampling.valueColumn, Qt::CaseInsensitive)) {
+            *errorMessage = QString("sampling value column not found table=%1 column=%2").arg(rule.tableName, rule.sampling.valueColumn);
             return false;
         }
         if (!rule.sampling.resetColumn.isEmpty() && !columns.contains(rule.sampling.resetColumn, Qt::CaseInsensitive)) {
@@ -397,7 +397,7 @@ AccessDeltaCapture::SamplingResult AccessDeltaCapture::applySampling(const Acces
     if (rule.sampling.strategy == "last") {
         return applyLastSampling(rule, monitorColumn, rows, errorMessage);
     }
-    if (rule.sampling.strategy == "segment_interval_last_match") {
+    if (rule.sampling.strategy == "interval_last_by_value") {
         return applySegmentIntervalLastMatchSampling(rule, monitorColumn, rows, errorMessage);
     }
     *errorMessage = QString("invalid sampling config table=%1").arg(rule.tableName);
@@ -445,7 +445,7 @@ AccessDeltaCapture::SamplingResult AccessDeltaCapture::applySegmentIntervalLastM
     if (rows.isEmpty()) {
         return result;
     }
-    if (rule.sampling.intervalHours <= 0 || rule.sampling.timeColumn.isEmpty() || rule.sampling.matchColumn.isEmpty()) {
+    if (rule.sampling.intervalHours <= 0 || rule.sampling.timeColumn.isEmpty() || rule.sampling.valueColumn.isEmpty()) {
         *errorMessage = QString("invalid sampling config table=%1").arg(rule.tableName);
         return {};
     }
@@ -512,7 +512,7 @@ AccessDeltaCapture::SamplingResult AccessDeltaCapture::applySegmentIntervalLastM
             windowStart = windowStart.addSecs(intervalSeconds);
         }
 
-        if (valuesEqual(row.value(rule.sampling.matchColumn), rule.sampling.matchValue)
+        if (valuesEqual(row.value(rule.sampling.valueColumn), rule.sampling.value)
             && (latestQualifiedRow.isEmpty() || time >= latestQualifiedTime)) {
             latestQualifiedRow = row;
             latestQualifiedTime = time;
