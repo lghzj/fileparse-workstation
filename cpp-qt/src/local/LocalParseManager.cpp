@@ -43,6 +43,16 @@ QString sha256Bytes(const QByteArray &bytes) {
     return "sha256:" + QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
 }
 
+QString sqlFieldTypeName(const QSqlField &field) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const char *name = field.metaType().name();
+#else
+    // Qt 5 describes SQL columns with QVariant::Type and only exposes metaType() in Qt 6.
+    const char *name = QMetaType::typeName(static_cast<int>(field.type()));
+#endif
+    return name != nullptr ? QString::fromLatin1(name) : QString();
+}
+
 bool sha256File(const QString &path, QString *hash, QString *errorMessage) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -676,7 +686,7 @@ QVector<LocalParseManager::TableInfo> LocalParseManager::discoverTables(const De
                 const QSqlField field = record.field(index);
                 QJsonObject column;
                 column["name"] = field.name();
-                column["type"] = field.metaType().name();
+                column["type"] = sqlFieldTypeName(field);
                 table.schema.append(column);
             }
         } else {
@@ -685,7 +695,7 @@ QVector<LocalParseManager::TableInfo> LocalParseManager::discoverTables(const De
                 const QSqlField field = record.field(index);
                 QJsonObject column;
                 column["name"] = field.name();
-                column["type"] = field.metaType().name();
+                column["type"] = sqlFieldTypeName(field);
                 table.schema.append(column);
             }
         }
