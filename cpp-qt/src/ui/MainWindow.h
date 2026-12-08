@@ -25,6 +25,7 @@
 #include <QSpinBox>
 
 class QCloseEvent;
+class LocalParseManager;
 
 class MainWindow final : public QMainWindow {
     Q_OBJECT
@@ -55,9 +56,17 @@ private:
     void appendLog(const QString &message);
     void toggleWorkstation();
     void stopWorkstation();
+    void enqueueLocalFile(const DeviceConfig &device, const QString &path);
+    void startLocalParseManager();
+    void stopLocalParseManager();
+    void syncLocalParseSettings();
     void setStatusValue(QLabel *label, const QString &text, const QString &color);
     void updateStatusCards();
     void refreshDeviceTable();
+    // Persists the local pause state and asks the worker to reload it. Paused
+    // configs start no snapshots, plugin runs or uploads until resumed.
+    void setDeviceLocalParsePaused(int deviceId, bool paused, const QString &reason);
+    bool configChangeBlockedByUnfinishedBatches(const RuntimeConfig &incoming);
     QJsonObject runDiagnostics(bool checkNetwork, bool showMessage);
     void renderDiagnostics(const QJsonObject &result);
     void chooseAndUploadFile();
@@ -81,6 +90,8 @@ private:
     UploadManager uploadManager_;
     QThread accessCaptureThread_;
     AccessDeltaCapture *accessDeltaCapture_ = nullptr;
+    QThread localParseThread_;
+    LocalParseManager *localParseManager_ = nullptr;
     WebSocketClient webSocketClient_;
     WatchManager watchManager_;
     RuntimeConfig runtimeConfig_;

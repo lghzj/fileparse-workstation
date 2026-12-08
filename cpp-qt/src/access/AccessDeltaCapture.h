@@ -41,6 +41,11 @@ private:
         int rawRowCount = 0;
     };
 
+    struct SamplingResult {
+        QJsonArray rows;
+        QString consumedCursorTo;
+    };
+
     QString snapshotFile(const QString &sourcePath, QString *errorMessage) const;
     QVector<TableDelta> readDeltas(const DeviceConfig &device, const QString &sourcePath, const QString &snapshotPath, QString *errorMessage);
     bool openAccessDatabase(const QString &snapshotPath, const QString &connectionName, QSqlDatabase *database, QString *errorMessage) const;
@@ -49,11 +54,16 @@ private:
     QString readMaxCursor(QSqlDatabase &database, const QString &tableName, const QString &monitorColumn, QString *errorMessage) const;
     QString writeDeltaJson(const DeviceConfig &device, const QString &sourcePath, const QVector<TableDelta> &deltas, QString *errorMessage);
     bool validateRuleAgainstSchema(const AccessRuleConfig &rule, const QJsonArray &schema, QString *errorMessage) const;
-    QJsonArray applyLastSampling(const AccessRuleConfig &rule, const QJsonArray &rows, QString *errorMessage) const;
+    SamplingResult applySampling(const AccessRuleConfig &rule, const QString &monitorColumn, const QJsonArray &rows, QString *errorMessage) const;
+    SamplingResult applyLastSampling(const AccessRuleConfig &rule, const QString &monitorColumn, const QJsonArray &rows, QString *errorMessage) const;
+    SamplingResult applySegmentIntervalLastMatchSampling(const AccessRuleConfig &rule, const QString &monitorColumn, const QJsonArray &rows, QString *errorMessage) const;
     static QString quoteIdentifier(const QString &identifier);
     static QJsonValue toJsonValue(const QVariant &value);
     static QString cursorToString(const QVariant &value);
+    static QString cursorToString(const QJsonValue &value);
     static QDateTime parseDateTimeValue(const QJsonValue &value);
+    static bool valuesEqual(const QJsonValue &actual, const QJsonValue &expected);
+    static bool numericValue(const QJsonValue &value, double *number);
 
     LocalDatabase database_;
 };

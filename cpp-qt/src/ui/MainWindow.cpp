@@ -4,7 +4,9 @@
 #include "system/DiagnosticExporter.h"
 #include "system/LogManager.h"
 #include "system/SystemDiagnostics.h"
+#include "local/LocalParseManager.h"
 
+#include <QAction>
 #include <algorithm>
 #include <QDateTime>
 #include <QDesktopServices>
@@ -37,6 +39,20 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+namespace {
+
+// Binding-level signature of one device config. It mirrors the fields that
+// RuntimeConfig::toJsonArray serializes, so plugin binding, device binding,
+// source path, parse parameters and enabled state all count as a change.
+QString deviceBindingSignature(const DeviceConfig &device) {
+    RuntimeConfig single;
+    single.devices.append(device);
+    const QJsonObject object = single.toJsonArray().first().toObject();
+    return QString::fromUtf8(QJsonDocument(object).toJson(QJsonDocument::Compact));
+}
+
+}  // namespace
+
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent), uploadManager_(&apiClient_, &database_, this) {
     qRegisterMetaType<DeviceConfig>("DeviceConfig");
@@ -46,6 +62,13 @@ MainWindow::MainWindow(QWidget *parent)
     accessDeltaCapture_->moveToThread(&accessCaptureThread_);
     connect(&accessCaptureThread_, &QThread::finished, accessDeltaCapture_, &QObject::deleteLater);
     accessCaptureThread_.start();
+
+    localParseManager_ = new LocalParseManager();
+    localParseManager_->moveToThread(&localParseThread_);
+    connect(&localParseThread_, &QThread::finished, localParseManager_, &QObject::deleteLater);
+    connect(localParseManager_, &LocalParseManager::logMessage, this, &MainWindow::appendLog);
+    connect(localParseManager_, &LocalParseManager::recordsChanged, this, &MainWindow::refreshUploadTable);
+    localParseThread_.start();
 
     buildUi();
     setupTray();
@@ -190,6 +213,7 @@ MainWindow::MainWindow(QWidget *parent)
             startWatchButton_->setEnabled(true);
             webSocketClient_.start();
             watchManager_.setRuntimeConfig(runtimeConfig_);
+            startLocalParseManager();
             watchManager_.start();
             workstationRunning_ = true;
             appendLog("工作站已启动");
@@ -295,12 +319,27 @@ MainWindow::MainWindow(QWidget *parent)
     connect(&watchManager_, &WatchManager::fileReady, this, [this](const UploadRequest &request) {
         uploadRequest(request);
     });
-    connect(&watchManager_, &WatchManager::accessFileReady, accessDeltaCapture_, &AccessDeltaCapture::captureFile, Qt::QueuedConnection);
+    connect(&watchManager_, &WatchManager::accessFileReady, this, [this](const DeviceConfig &device, const QString &path) {
+        if (device.localParseMode) {
+            enqueueLocalFile(device, path);
+            return;
+        }
+        QMetaObject::invokeMethod(accessDeltaCapture_, "captureFile", Qt::QueuedConnection,
+                                  Q_ARG(DeviceConfig, device), Q_ARG(QString, path));
+    });
     updateStatusCards();
     refreshDeviceTable();
 }
 
 MainWindow::~MainWindow() {
+    if (localParseManager_ != nullptr && localParseThread_.isRunning()) {
+        QMetaObject::invokeMethod(localParseManager_, "shutdown", Qt::BlockingQueuedConnection);
+    }
+    localParseThread_.quit();
+    if (!localParseThread_.wait(5000)) {
+        localParseThread_.terminate();
+        localParseThread_.wait(2000);
+    }
     accessCaptureThread_.quit();
     accessCaptureThread_.wait(5000);
 }
@@ -617,16 +656,42 @@ QWidget *MainWindow::buildStatusTab() {
     auto *deviceLayout = new QVBoxLayout(deviceGroup);
     deviceLayout->setContentsMargins(0, 6, 0, 0);
     deviceLayout->setSpacing(6);
-    deviceTable_ = new QTableWidget(0, 4, deviceGroup);
-    deviceTable_->setHorizontalHeaderLabels({"设备", "监听文件/目录", "类型", "启用"});
+    deviceTable_ = new QTableWidget(0, 5, deviceGroup);
+    deviceTable_->setHorizontalHeaderLabels({"设备", "监听文件/目录", "类型", "启用", "本地解析"});
     configureTable(deviceTable_);
     deviceTable_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Interactive);
     deviceTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
     deviceTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
     deviceTable_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Interactive);
+    deviceTable_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
     deviceTable_->setColumnWidth(0, 180);
     deviceTable_->setColumnWidth(2, 100);
-    deviceTable_->setColumnWidth(3, 100);
+    deviceTable_->setColumnWidth(3, 70);
+    deviceTable_->setColumnWidth(4, 110);
+    deviceTable_->setToolTip("右键本地解析配置可暂停或恢复采集与上传");
+    deviceTable_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(deviceTable_, &QTableWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        const int row = deviceTable_->rowAt(pos.y());
+        if (row < 0 || row >= runtimeConfig_.devices.size()) {
+            return;
+        }
+        const DeviceConfig device = runtimeConfig_.devices[row];
+        if (!device.localParseMode) {
+            return;
+        }
+        QSet<int> pausedIds;
+        QString errorMessage;
+        if (!database_.localParsePausedDevices(&pausedIds, &errorMessage)) {
+            appendLog("读取本地解析暂停状态失败: " + errorMessage);
+            return;
+        }
+        const bool paused = pausedIds.contains(device.deviceId);
+        QMenu menu(this);
+        QAction *toggle = menu.addAction(paused ? "恢复本地解析" : "暂停本地解析");
+        if (menu.exec(deviceTable_->viewport()->mapToGlobal(pos)) == toggle) {
+            setDeviceLocalParsePaused(device.deviceId, !paused, paused ? QString() : QStringLiteral("手动暂停"));
+        }
+    });
     deviceTable_->setMinimumHeight(130);
     deviceTable_->setMaximumHeight(190);
     deviceTable_->clearSelection();
@@ -933,6 +998,7 @@ void MainWindow::loadSettings() {
         runtimeConfig_ = cachedConfig;
         webSocketClient_.setHeartbeatIntervalSeconds(runtimeConfig_.heartbeatIntervalSeconds);
         watchManager_.setRuntimeConfig(runtimeConfig_);
+        syncLocalParseSettings();
         appendLog(QString("cached config loaded version=%1 items=%2")
                       .arg(runtimeConfig_.configVersion)
                       .arg(runtimeConfig_.devices.size()));
@@ -979,6 +1045,7 @@ void MainWindow::applySettingsToClients() {
     apiClient_.setSettings(settings);
     webSocketClient_.setSettings(settings);
     uploadManager_.setUploadsEnabled(!settings.token.trimmed().isEmpty());
+    syncLocalParseSettings();
 }
 
 void MainWindow::appendLog(const QString &message) {
@@ -1009,10 +1076,57 @@ void MainWindow::toggleWorkstation() {
 
 void MainWindow::stopWorkstation() {
     watchManager_.stop();
+    stopLocalParseManager();
     webSocketClient_.stop();
     workstationRunning_ = false;
     appendLog("工作站已停止");
     updateStatusCards();
+}
+
+void MainWindow::enqueueLocalFile(const DeviceConfig &device, const QString &path) {
+    if (localParseManager_ == nullptr) {
+        return;
+    }
+    const DeviceConfig deviceCopy = device;
+    const QString pathCopy = path;
+    QMetaObject::invokeMethod(localParseManager_, [manager = localParseManager_, deviceCopy, pathCopy]() {
+        manager->enqueueFile(deviceCopy, pathCopy);
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::startLocalParseManager() {
+    if (localParseManager_ == nullptr) {
+        return;
+    }
+    const WorkstationSettings settings = currentSettings();
+    const RuntimeConfig config = runtimeConfig_;
+    QMetaObject::invokeMethod(localParseManager_, [manager = localParseManager_, settings, config]() {
+        manager->setSettings(settings);
+        manager->setRuntimeConfig(config);
+        manager->start();
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::stopLocalParseManager() {
+    if (localParseManager_ == nullptr) {
+        return;
+    }
+    QMetaObject::invokeMethod(localParseManager_, [manager = localParseManager_]() {
+        manager->stop();
+    }, Qt::QueuedConnection);
+}
+
+void MainWindow::syncLocalParseSettings() {
+    if (localParseManager_ == nullptr) {
+        return;
+    }
+    const WorkstationSettings settings = currentSettings();
+    const RuntimeConfig config = runtimeConfig_;
+    QMetaObject::invokeMethod(localParseManager_, [manager = localParseManager_, settings, config]() {
+        manager->setSettings(settings);
+        manager->setRuntimeConfig(config);
+        manager->reloadPausedDevices();
+    }, Qt::QueuedConnection);
 }
 
 void MainWindow::setStatusValue(QLabel *label, const QString &text, const QString &color) {
@@ -1053,15 +1167,25 @@ void MainWindow::refreshDeviceTable() {
         return;
     }
     deviceTable_->setRowCount(runtimeConfig_.devices.size());
+    QSet<int> pausedIds;
+    QString pauseError;
+    if (!database_.localParsePausedDevices(&pausedIds, &pauseError) && !pauseError.isEmpty()) {
+        appendLog("读取本地解析暂停状态失败: " + pauseError);
+    }
     for (int row = 0; row < runtimeConfig_.devices.size(); ++row) {
         const DeviceConfig &device = runtimeConfig_.devices[row];
+        QString localParseState = "—";
+        if (device.localParseMode) {
+            localParseState = pausedIds.contains(device.deviceId) ? "已暂停" : "运行";
+        }
         QStringList values;
-        if (deviceTable_->columnCount() == 4) {
+        if (deviceTable_->columnCount() == 5) {
             values = QStringList({
                 device.deviceName.isEmpty() ? QString::number(device.deviceId) : device.deviceName,
                 device.watchFilePattern.isEmpty() ? device.watchPath : QString("%1 (%2)").arg(device.watchPath, device.watchFilePattern),
                 device.fileType,
                 device.enabled ? "是" : "否",
+                localParseState,
             });
         } else {
             values = QStringList({
@@ -1072,6 +1196,7 @@ void MainWindow::refreshDeviceTable() {
                 device.fileType,
                 QString::number(device.stableSeconds),
                 device.enabled ? "是" : "否",
+                localParseState,
             });
         }
         for (int column = 0; column < values.size(); ++column) {
@@ -1082,6 +1207,78 @@ void MainWindow::refreshDeviceTable() {
     }
     deviceTable_->clearSelection();
     deviceTable_->setCurrentCell(-1, -1);
+}
+
+void MainWindow::setDeviceLocalParsePaused(int deviceId, bool paused, const QString &reason) {
+    QString errorMessage;
+    if (!database_.setLocalParsePaused(deviceId, paused, reason, &errorMessage)) {
+        appendLog(QString("保存本地解析暂停状态失败 device=%1: %2").arg(deviceId).arg(errorMessage));
+        return;
+    }
+    if (localParseManager_ != nullptr) {
+        QMetaObject::invokeMethod(localParseManager_, "reloadPausedDevices", Qt::QueuedConnection);
+    }
+    appendLog(paused ? QString("本地解析配置 %1 已暂停: %2").arg(deviceId).arg(reason)
+                     : QString("本地解析配置 %1 已恢复").arg(deviceId));
+    refreshDeviceTable();
+}
+
+bool MainWindow::configChangeBlockedByUnfinishedBatches(const RuntimeConfig &incoming) {
+    QHash<int, DeviceConfig> baselineById;
+    for (const DeviceConfig &device : runtimeConfig_.devices) {
+        baselineById.insert(device.deviceId, device);
+    }
+
+    // Any local-parse config whose binding, source path or parse parameters
+    // changed - including a switch to/from local mode and a config removed
+    // from the platform payload - needs a drain check first (doc §1.6.5).
+    QSet<int> changed;
+    QSet<int> seen;
+    for (const DeviceConfig &device : incoming.devices) {
+        seen.insert(device.deviceId);
+        const auto it = baselineById.constFind(device.deviceId);
+        const bool baselineLocal = it != baselineById.constEnd() && it->localParseMode;
+        if (device.localParseMode) {
+            if (it == baselineById.constEnd()
+                || deviceBindingSignature(*it) != deviceBindingSignature(device)) {
+                changed.insert(device.deviceId);
+            }
+        } else if (baselineLocal) {
+            changed.insert(device.deviceId);
+        }
+    }
+    for (const DeviceConfig &device : runtimeConfig_.devices) {
+        if (!seen.contains(device.deviceId) && device.localParseMode) {
+            changed.insert(device.deviceId);
+        }
+    }
+    if (changed.isEmpty()) {
+        return false;
+    }
+
+    QSet<int> unfinished;
+    QString errorMessage;
+    if (!database_.unfinishedLocalParseDevices(&unfinished, &errorMessage)) {
+        appendLog("检查未完成本地解析批次失败，拒绝应用新配置: " + errorMessage);
+        return true;
+    }
+    QVector<int> blocked;
+    QStringList blockedIds;
+    for (int deviceId : changed) {
+        if (unfinished.contains(deviceId)) {
+            blocked.append(deviceId);
+            blockedIds.append(QString::number(deviceId));
+        }
+    }
+    if (blocked.isEmpty()) {
+        return false;
+    }
+    for (int deviceId : blocked) {
+        setDeviceLocalParsePaused(deviceId, true, QStringLiteral("平台配置已变更但存在未完成批次"));
+    }
+    appendLog(QString("平台配置已变更但配置 %1 仍有未完成批次，已暂停这些配置；请先排空或人工对账后再同步配置")
+                  .arg(blockedIds.join(",")));
+    return true;
 }
 
 QJsonObject MainWindow::runDiagnostics(bool checkNetwork, bool showMessage) {
@@ -1178,10 +1375,19 @@ void MainWindow::applyConfigPayload(const QJsonObject &payload) {
         appendLog("config rejected: " + errorMessage);
         return;
     }
+    if (configChangeBlockedByUnfinishedBatches(parsed)) {
+        // Do not apply, do not overwrite the cached baseline: the operator
+        // must drain the old batches first, then pull the config again.
+        return;
+    }
     runtimeConfig_ = parsed;
     configStore_.saveRuntimeConfig(runtimeConfig_);
     webSocketClient_.setHeartbeatIntervalSeconds(runtimeConfig_.heartbeatIntervalSeconds);
     watchManager_.setRuntimeConfig(runtimeConfig_);
+    syncLocalParseSettings();
+    if (localParseManager_ != nullptr) {
+        QMetaObject::invokeMethod(localParseManager_, "ensureConfiguredPlugins", Qt::QueuedConnection);
+    }
     appendLog(QString("config version=%1 items=%2 heartbeat=%3s")
                   .arg(runtimeConfig_.configVersion)
                   .arg(runtimeConfig_.devices.size())
@@ -1303,6 +1509,7 @@ void MainWindow::refreshUploadTable() {
                 item->setData(Qt::UserRole + 3, upload.request.fileMtime.toUTC().toString(Qt::ISODateWithMs));
                 item->setData(Qt::UserRole + 4, upload.request.fileHash);
                 item->setData(Qt::UserRole + 5, upload.request.fileName);
+                item->setData(Qt::UserRole + 6, upload.batchId);
             }
             uploadTable_->setItem(row, column, item);
         }
@@ -1327,6 +1534,27 @@ void MainWindow::retrySelectedUpload() {
     request.fileMtime = QDateTime::fromString(anchor->data(Qt::UserRole + 3).toString(), Qt::ISODateWithMs);
     request.fileHash = anchor->data(Qt::UserRole + 4).toString();
     request.fileName = anchor->data(Qt::UserRole + 5).toString();
+    const qlonglong batchId = anchor->data(Qt::UserRole + 6).toLongLong();
+
+    if (batchId > 0) {
+        // Local-parse batches must be re-uploaded from the stored resultFile
+        // bytes (doc §1.6.12 path semantics), never from the source .mdb.
+        QSet<int> pausedIds;
+        QString pauseError;
+        if (!database_.localParsePausedDevices(&pausedIds, &pauseError)) {
+            appendLog("读取本地解析暂停状态失败: " + pauseError);
+            return;
+        }
+        if (pausedIds.contains(request.deviceId)) {
+            appendLog(QString("本地解析配置 %1 已暂停，拒绝重试").arg(request.deviceId));
+            return;
+        }
+        if (localParseManager_ != nullptr && localParseThread_.isRunning()) {
+            QMetaObject::invokeMethod(localParseManager_, "retryPendingBatches", Qt::QueuedConnection);
+            appendLog(QString("已提交本地解析批次恢复上传 batch=%1").arg(batchId));
+        }
+        return;
+    }
 
     QFileInfo info(request.localPath);
     if (!info.exists() || !info.isFile()) {
@@ -1369,7 +1597,34 @@ void MainWindow::resetLocalStorage() {
     if (accessDeltaCapture_ != nullptr) {
         QMetaObject::invokeMethod(accessDeltaCapture_, "closeDatabase", Qt::BlockingQueuedConnection);
     }
-    database_.close();
+    if (localParseManager_ != nullptr && localParseThread_.isRunning()) {
+        QMetaObject::invokeMethod(localParseManager_, "shutdown", Qt::BlockingQueuedConnection);
+    }
+
+    QString pendingError;
+    const QVector<StoredUpload> pendingBatches = database_.pendingLocalParseUploads(1, &pendingError);
+    if (!pendingError.isEmpty() || !pendingBatches.isEmpty()) {
+        uploadManager_.startRetryTimer();
+        if (wasRunning) {
+            webSocketClient_.start();
+            startLocalParseManager();
+            watchManager_.start(false);
+            workstationRunning_ = true;
+        }
+        updateStatusCards();
+        if (pendingError.isEmpty()) {
+            QMessageBox::warning(this, "无法重置", "存在未完成的本地解析批次，请等待重传完成或人工对账后再重置。");
+        } else {
+            QMessageBox::warning(this, "无法重置", "读取未完成批次失败：" + pendingError);
+        }
+        return;
+    }
+
+    QString dbError;
+    if (!database_.resetLocalParseState(&dbError)) {
+        QMessageBox::warning(this, "重置失败", "清理本地解析状态失败：" + dbError);
+        return;
+    }
 
     const QString appDataDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     if (appDataDir.trimmed().isEmpty()) {
@@ -1379,7 +1634,7 @@ void MainWindow::resetLocalStorage() {
 
     bool success = true;
     QStringList failedTargets;
-    const QStringList directories = {"access-delta", "access-snapshots", "logs"};
+    const QStringList directories = {"access-delta", "access-snapshots", "local-parse", "logs"};
     for (const QString &name : directories) {
         QDir dir(QDir(appDataDir).filePath(name));
         if (dir.exists() && !dir.removeRecursively()) {
@@ -1388,23 +1643,10 @@ void MainWindow::resetLocalStorage() {
         }
     }
 
-    const QString databasePath = LocalDatabase::databasePath();
-    const QStringList databaseFiles = {databasePath, databasePath + "-wal", databasePath + "-shm"};
-    for (const QString &path : databaseFiles) {
-        if (QFileInfo::exists(path) && !QFile::remove(path)) {
-            success = false;
-            failedTargets.append(path);
-        }
-    }
-
-    QString dbError;
-    if (!database_.open(&dbError)) {
-        QMessageBox::warning(this, "重置失败", "本地数据库重新初始化失败：" + dbError);
-        return;
-    }
     uploadManager_.startRetryTimer();
     if (wasRunning) {
         webSocketClient_.start();
+        startLocalParseManager();
         watchManager_.start(false);
         workstationRunning_ = true;
     }

@@ -6,6 +6,10 @@ AccessSamplingConfig AccessSamplingConfig::fromJson(const QJsonObject &object) {
     config.timeColumn = object.value("timeColumn").toString().trimmed();
     config.intervalHours = object.value("intervalHours").toInt(0);
     config.strategy = object.value("strategy").toString().trimmed();
+    config.matchColumn = object.value("matchColumn").toString().trimmed();
+    config.matchValue = object.value("matchValue");
+    config.resetColumn = object.value("resetColumn").toString().trimmed();
+    config.resetValue = object.value("resetValue");
     return config;
 }
 
@@ -15,6 +19,14 @@ QJsonObject AccessSamplingConfig::toJson() const {
     object["timeColumn"] = timeColumn;
     object["intervalHours"] = intervalHours;
     object["strategy"] = strategy;
+    if (!matchColumn.isEmpty()) {
+        object["matchColumn"] = matchColumn;
+        object["matchValue"] = matchValue;
+    }
+    if (!resetColumn.isEmpty()) {
+        object["resetColumn"] = resetColumn;
+        object["resetValue"] = resetValue;
+    }
     return object;
 }
 
@@ -30,8 +42,26 @@ bool AccessSamplingConfig::isValid(QString *errorMessage) const {
         if (errorMessage) *errorMessage = "accessRule.sampling.intervalHours must be greater than zero";
         return false;
     }
-    if (strategy != "last") {
-        if (errorMessage) *errorMessage = "accessRule.sampling.strategy currently supports only last";
+    if (strategy != "last" && strategy != "segment_interval_last_match") {
+        if (errorMessage) *errorMessage = "accessRule.sampling.strategy currently supports only last or segment_interval_last_match";
+        return false;
+    }
+    if (strategy == "segment_interval_last_match") {
+        if (matchColumn.trimmed().isEmpty()) {
+            if (errorMessage) *errorMessage = "accessRule.sampling.matchColumn is required for segment_interval_last_match";
+            return false;
+        }
+        if (matchValue.isUndefined() || matchValue.isNull()) {
+            if (errorMessage) *errorMessage = "accessRule.sampling.matchValue is required for segment_interval_last_match";
+            return false;
+        }
+        if (!resetColumn.trimmed().isEmpty() && (resetValue.isUndefined() || resetValue.isNull())) {
+            if (errorMessage) *errorMessage = "accessRule.sampling.resetValue is required when resetColumn is set";
+            return false;
+        }
+    }
+    if (strategy == "last" && (!matchColumn.trimmed().isEmpty() || !resetColumn.trimmed().isEmpty())) {
+        if (errorMessage) *errorMessage = "accessRule.sampling match/reset columns require segment_interval_last_match";
         return false;
     }
     return true;
@@ -93,6 +123,10 @@ DeviceConfig DeviceConfig::fromJson(const QJsonObject &object) {
     config.deviceId = object.value("deviceId").toInt();
     config.deviceCode = object.value("deviceCode").toString();
     config.deviceName = object.value("deviceName").toString();
+    config.pluginId = object.value("pluginId").toInt();
+    config.pluginName = object.value("pluginName").toString();
+    config.pluginVersion = object.value("pluginVersion").toString().trimmed();
+    config.pluginFileHash = object.value("pluginFileHash").toString().trimmed();
     config.watchPath = object.value("watchPath").toString();
     config.watchFilePattern = object.value("watchFilePattern").toString().trimmed();
     config.fileType = object.value("fileType").toString();
@@ -102,6 +136,12 @@ DeviceConfig DeviceConfig::fromJson(const QJsonObject &object) {
     config.maxDepth = object.value("maxDepth").toInt(0);
     config.accessMode = object.value("accessMode").toString("table_delta");
     config.accessFirstRunPolicy = object.value("accessFirstRunPolicy").toString("start_from_latest");
+    config.localParseMode = object.value("mode").toString() == "local";
+    if (config.localParseMode) {
+        config.localTimeColumn = object.value("timeColumn").toString().trimmed();
+        config.localTieBreakerColumn = object.value("tieBreakerColumn").toString("ID").trimmed();
+        config.localSampleLayout = object.value("sampleLayout").toString().trimmed();
+    }
     const QJsonArray accessRule = object.value("accessRule").toArray();
     for (const QJsonValue &value : accessRule) {
         if (value.isObject()) {
@@ -137,6 +177,29 @@ bool DeviceConfig::isValid(QString *errorMessage) const {
         return false;
     }
     if (fileType.compare("access", Qt::CaseInsensitive) == 0) {
+        if (localParseMode) {
+            if (pluginId <= 0) {
+                if (errorMessage) *errorMessage = "pluginId is required for local access parsing";
+                return false;
+            }
+            if (pluginVersion.isEmpty() || pluginFileHash.isEmpty()) {
+                if (errorMessage) *errorMessage = "pluginVersion and pluginFileHash are required for local access parsing";
+                return false;
+            }
+            if (localTimeColumn.isEmpty()) {
+                if (errorMessage) *errorMessage = "timeColumn is required for local access parsing";
+                return false;
+            }
+            if (localTieBreakerColumn.isEmpty()) {
+                if (errorMessage) *errorMessage = "tieBreakerColumn is required for local access parsing";
+                return false;
+            }
+            if (localSampleLayout != "row_per_sample" && localSampleLayout != "table_per_sample") {
+                if (errorMessage) *errorMessage = "sampleLayout must be row_per_sample or table_per_sample";
+                return false;
+            }
+            return true;
+        }
         if (accessMode != "table_delta" && accessMode != "new_file") {
             if (errorMessage) *errorMessage = "accessMode must be table_delta or new_file";
             return false;
@@ -190,6 +253,10 @@ QJsonArray RuntimeConfig::toJsonArray() const {
         object["deviceId"] = device.deviceId;
         object["deviceCode"] = device.deviceCode;
         object["deviceName"] = device.deviceName;
+        object["pluginId"] = device.pluginId;
+        object["pluginName"] = device.pluginName;
+        object["pluginVersion"] = device.pluginVersion;
+        object["pluginFileHash"] = device.pluginFileHash;
         object["watchPath"] = device.watchPath;
         object["watchFilePattern"] = device.watchFilePattern;
         object["fileType"] = device.fileType;
@@ -198,13 +265,20 @@ QJsonArray RuntimeConfig::toJsonArray() const {
         object["recursive"] = device.recursive;
         object["maxDepth"] = device.maxDepth;
         if (device.fileType.compare("access", Qt::CaseInsensitive) == 0) {
-            object["accessMode"] = device.accessMode;
-            object["accessFirstRunPolicy"] = device.accessFirstRunPolicy;
-            QJsonArray accessRule;
-            for (const AccessRuleConfig &rule : device.accessRules) {
-                accessRule.append(rule.toJson());
+            if (device.localParseMode) {
+                object["mode"] = "local";
+                object["timeColumn"] = device.localTimeColumn;
+                object["tieBreakerColumn"] = device.localTieBreakerColumn;
+                object["sampleLayout"] = device.localSampleLayout;
+            } else {
+                object["accessMode"] = device.accessMode;
+                object["accessFirstRunPolicy"] = device.accessFirstRunPolicy;
+                QJsonArray accessRule;
+                for (const AccessRuleConfig &rule : device.accessRules) {
+                    accessRule.append(rule.toJson());
+                }
+                object["accessRule"] = accessRule;
             }
-            object["accessRule"] = accessRule;
         }
         array.append(object);
     }

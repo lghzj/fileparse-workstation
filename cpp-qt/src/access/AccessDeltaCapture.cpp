@@ -18,6 +18,8 @@
 #include <QStandardPaths>
 #include <QUuid>
 
+#include <cmath>
+
 AccessDeltaCapture::AccessDeltaCapture(QObject *parent)
     : QObject(parent), database_("workstation_access_capture") {}
 
@@ -271,9 +273,18 @@ AccessDeltaCapture::TableDelta AccessDeltaCapture::readTableDelta(QSqlDatabase &
     }
     delta.rawRowCount = delta.rows.size();
     if (rule.sampling.enabled) {
-        delta.rows = applyLastSampling(rule, delta.rows, errorMessage);
+        const SamplingResult samplingResult = applySampling(rule, monitorColumn, delta.rows, errorMessage);
         if (!errorMessage->isEmpty()) {
             return delta;
+        }
+        delta.rows = samplingResult.rows;
+        delta.cursorTo = samplingResult.consumedCursorTo;
+        if (delta.rows.isEmpty() && !delta.cursorTo.isEmpty() && delta.cursorTo != delta.cursorFrom) {
+            if (!database_.setAccessCursor(device.deviceId, QFileInfo(sourcePath).absoluteFilePath(), rule.tableName, monitorColumn, delta.cursorTo, errorMessage)) {
+                return delta;
+            }
+            emit logMessage(QString("access sampling skipped rows and advanced cursor table=%1 column=%2 value=%3")
+                                .arg(rule.tableName, monitorColumn, delta.cursorTo));
         }
     }
     return delta;
@@ -369,13 +380,34 @@ bool AccessDeltaCapture::validateRuleAgainstSchema(const AccessRuleConfig &rule,
         *errorMessage = QString("sampling time column not found table=%1 column=%2").arg(rule.tableName, rule.sampling.timeColumn);
         return false;
     }
+    if (rule.sampling.enabled && rule.sampling.strategy == "segment_interval_last_match") {
+        if (!columns.contains(rule.sampling.matchColumn, Qt::CaseInsensitive)) {
+            *errorMessage = QString("sampling match column not found table=%1 column=%2").arg(rule.tableName, rule.sampling.matchColumn);
+            return false;
+        }
+        if (!rule.sampling.resetColumn.isEmpty() && !columns.contains(rule.sampling.resetColumn, Qt::CaseInsensitive)) {
+            *errorMessage = QString("sampling reset column not found table=%1 column=%2").arg(rule.tableName, rule.sampling.resetColumn);
+            return false;
+        }
+    }
     return true;
 }
 
-QJsonArray AccessDeltaCapture::applyLastSampling(const AccessRuleConfig &rule, const QJsonArray &rows, QString *errorMessage) const {
-    QJsonArray sampled;
+AccessDeltaCapture::SamplingResult AccessDeltaCapture::applySampling(const AccessRuleConfig &rule, const QString &monitorColumn, const QJsonArray &rows, QString *errorMessage) const {
+    if (rule.sampling.strategy == "last") {
+        return applyLastSampling(rule, monitorColumn, rows, errorMessage);
+    }
+    if (rule.sampling.strategy == "segment_interval_last_match") {
+        return applySegmentIntervalLastMatchSampling(rule, monitorColumn, rows, errorMessage);
+    }
+    *errorMessage = QString("invalid sampling config table=%1").arg(rule.tableName);
+    return {};
+}
+
+AccessDeltaCapture::SamplingResult AccessDeltaCapture::applyLastSampling(const AccessRuleConfig &rule, const QString &monitorColumn, const QJsonArray &rows, QString *errorMessage) const {
+    SamplingResult result;
     if (rows.isEmpty()) {
-        return sampled;
+        return result;
     }
     if (rule.sampling.intervalHours <= 0 || rule.sampling.strategy != "last") {
         *errorMessage = QString("invalid sampling config table=%1").arg(rule.tableName);
@@ -399,12 +431,96 @@ QJsonArray AccessDeltaCapture::applyLastSampling(const AccessRuleConfig &rule, c
             latestByBucket[bucket] = row;
             latestTimeByBucket[bucket] = time;
         }
+        result.consumedCursorTo = cursorToString(row.value(monitorColumn));
     }
 
     for (auto iterator = latestByBucket.constBegin(); iterator != latestByBucket.constEnd(); ++iterator) {
-        sampled.append(iterator.value());
+        result.rows.append(iterator.value());
     }
-    return sampled;
+    return result;
+}
+
+AccessDeltaCapture::SamplingResult AccessDeltaCapture::applySegmentIntervalLastMatchSampling(const AccessRuleConfig &rule, const QString &monitorColumn, const QJsonArray &rows, QString *errorMessage) const {
+    SamplingResult result;
+    if (rows.isEmpty()) {
+        return result;
+    }
+    if (rule.sampling.intervalHours <= 0 || rule.sampling.timeColumn.isEmpty() || rule.sampling.matchColumn.isEmpty()) {
+        *errorMessage = QString("invalid sampling config table=%1").arg(rule.tableName);
+        return {};
+    }
+
+    const qint64 intervalSeconds = static_cast<qint64>(rule.sampling.intervalHours) * 3600;
+    bool inSegment = false;
+    QDateTime windowStart;
+    QJsonObject latestQualifiedRow;
+    QDateTime latestQualifiedTime;
+    QString previousCursor;
+
+    auto appendCompletedWindow = [&]() {
+        if (!latestQualifiedRow.isEmpty()) {
+            result.rows.append(latestQualifiedRow);
+        }
+        if (!previousCursor.isEmpty()) {
+            result.consumedCursorTo = previousCursor;
+        }
+        latestQualifiedRow = QJsonObject();
+        latestQualifiedTime = QDateTime();
+    };
+
+    for (const QJsonValue &value : rows) {
+        const QJsonObject row = value.toObject();
+        const QDateTime time = parseDateTimeValue(row.value(rule.sampling.timeColumn));
+        if (!time.isValid()) {
+            *errorMessage = QString("sampling time parse failed table=%1 column=%2 value=%3")
+                                .arg(rule.tableName, rule.sampling.timeColumn, row.value(rule.sampling.timeColumn).toVariant().toString());
+            return {};
+        }
+
+        const QString currentCursor = cursorToString(row.value(monitorColumn));
+        const bool isReset = !rule.sampling.resetColumn.isEmpty()
+                             && valuesEqual(row.value(rule.sampling.resetColumn), rule.sampling.resetValue);
+
+        if (!inSegment) {
+            if (isReset) {
+                result.consumedCursorTo = currentCursor;
+                previousCursor = currentCursor;
+                continue;
+            }
+            inSegment = true;
+            windowStart = time;
+            latestQualifiedRow = QJsonObject();
+            latestQualifiedTime = QDateTime();
+        }
+
+        if (isReset) {
+            while (windowStart.isValid() && time >= windowStart.addSecs(intervalSeconds)) {
+                appendCompletedWindow();
+                windowStart = windowStart.addSecs(intervalSeconds);
+            }
+            result.consumedCursorTo = currentCursor;
+            inSegment = false;
+            windowStart = QDateTime();
+            latestQualifiedRow = QJsonObject();
+            latestQualifiedTime = QDateTime();
+            previousCursor = currentCursor;
+            continue;
+        }
+
+        while (windowStart.isValid() && time >= windowStart.addSecs(intervalSeconds)) {
+            appendCompletedWindow();
+            windowStart = windowStart.addSecs(intervalSeconds);
+        }
+
+        if (valuesEqual(row.value(rule.sampling.matchColumn), rule.sampling.matchValue)
+            && (latestQualifiedRow.isEmpty() || time >= latestQualifiedTime)) {
+            latestQualifiedRow = row;
+            latestQualifiedTime = time;
+        }
+        previousCursor = currentCursor;
+    }
+
+    return result;
 }
 
 QString AccessDeltaCapture::quoteIdentifier(const QString &identifier) {
@@ -459,6 +575,26 @@ QString AccessDeltaCapture::cursorToString(const QVariant &value) {
     return value.toString();
 }
 
+QString AccessDeltaCapture::cursorToString(const QJsonValue &value) {
+    if (value.isNull() || value.isUndefined()) {
+        return {};
+    }
+    if (value.isString()) {
+        return value.toString();
+    }
+    if (value.isDouble()) {
+        const double number = value.toDouble();
+        if (std::fabs(number - std::round(number)) < 0.0000001) {
+            return QString::number(static_cast<qlonglong>(std::llround(number)));
+        }
+        return QString::number(number, 'g', 15);
+    }
+    if (value.isBool()) {
+        return value.toBool() ? "true" : "false";
+    }
+    return value.toVariant().toString();
+}
+
 QDateTime AccessDeltaCapture::parseDateTimeValue(const QJsonValue &value) {
     if (value.isNull() || value.isUndefined()) {
         return {};
@@ -493,4 +629,35 @@ QDateTime AccessDeltaCapture::parseDateTimeValue(const QJsonValue &value) {
         }
     }
     return {};
+}
+
+bool AccessDeltaCapture::valuesEqual(const QJsonValue &actual, const QJsonValue &expected) {
+    double actualNumber = 0.0;
+    double expectedNumber = 0.0;
+    if (numericValue(actual, &actualNumber) && numericValue(expected, &expectedNumber)) {
+        return std::fabs(actualNumber - expectedNumber) < 0.0000001;
+    }
+    return actual.toVariant().toString().trimmed().compare(expected.toVariant().toString().trimmed(), Qt::CaseInsensitive) == 0;
+}
+
+bool AccessDeltaCapture::numericValue(const QJsonValue &value, double *number) {
+    if (value.isDouble()) {
+        *number = value.toDouble();
+        return true;
+    }
+    if (value.isBool()) {
+        *number = value.toBool() ? 1.0 : 0.0;
+        return true;
+    }
+    QString text = value.toString().trimmed();
+    if (text.endsWith('%')) {
+        text.chop(1);
+    }
+    bool ok = false;
+    const double parsed = text.trimmed().toDouble(&ok);
+    if (!ok) {
+        return false;
+    }
+    *number = parsed;
+    return true;
 }

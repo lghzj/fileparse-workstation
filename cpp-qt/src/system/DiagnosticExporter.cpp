@@ -61,6 +61,8 @@ bool DiagnosticExporter::exportBundle(
         object["status"] = upload.status;
         object["retryCount"] = upload.retryCount;
         object["dataNo"] = upload.dataNo;
+        object["tableName"] = upload.tableName;
+        object["batchId"] = upload.batchId;
         object["lastErrorMessage"] = upload.lastErrorMessage;
         object["updatedAt"] = upload.updatedAt;
         uploadArray.append(object);

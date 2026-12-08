@@ -32,6 +32,10 @@ set(NETSTAR_WORKSTATION_SOURCES
     src/api/ApiClient.h
     src/api/WebSocketClient.cpp
     src/api/WebSocketClient.h
+    src/local/LocalParseManager.cpp
+    src/local/LocalParseManager.h
+    src/local/LocalPluginRunner.cpp
+    src/local/LocalPluginRunner.h
     src/storage/ConfigStore.cpp
     src/storage/ConfigStore.h
     src/storage/LocalDatabase.cpp

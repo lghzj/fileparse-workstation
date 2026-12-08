@@ -1,5 +1,6 @@
 <RCC>
   <qresource prefix="/assets">
     <file>assets/netstar-workstation.png</file>
+    <file alias="local_runner.py">assets/local_runner.py</file>
   </qresource>
 </RCC>
