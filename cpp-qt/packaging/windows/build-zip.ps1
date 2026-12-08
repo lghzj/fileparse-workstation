@@ -1,10 +1,20 @@
 param(
     [string]$QtPrefix = $env:QT_PREFIX,
     [string]$Generator = "Ninja",
-    [string]$BuildType = "Release"
+    [string]$BuildType = "Release",
+    [switch]$SkipPython
 )
 
 $ErrorActionPreference = "Stop"
+
+# Pinned portable Python runtime for the local parse plugin chain. The
+# workstation starts parser plugins in a separate Python process, so the
+# package must ship an interpreter for target machines without Python.
+$PythonVersion = "3.11.18"
+$PythonReleaseTag = "20261201"
+$PythonArchiveSha256 = "d43c7fd5ee3382cc92cdc4f7de18d075f9d8354565a7d47b2ca8d83ae0750e0d"
+$PyodbcVersion = "5.5.0"
+$PyodbcWheelSha256 = "4daa866e9e417b47179bb5c480767e126917e2388d60375781d1a6a0f71d4221"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectDir = Resolve-Path (Join-Path $ScriptDir "../..")
@@ -22,6 +32,74 @@ if (-not $QtPrefix) {
 
 if (-not $QtPrefix) {
     throw "QtPrefix is required. Pass -QtPrefix C:\Qt\6.x.x\msvc2022_64 or set QT_PREFIX."
+}
+
+function Get-PinnedFile {
+    param(
+        [string]$Url,
+        [string]$TargetPath,
+        [string]$Sha256
+    )
+
+    if (Test-Path $TargetPath) {
+        $existing = (Get-FileHash -Path $TargetPath -Algorithm SHA256).Hash.ToLower()
+        if ($existing -eq $Sha256) {
+            return
+        }
+        Remove-Item $TargetPath -Force
+    }
+
+    Write-Host "Downloading $Url"
+    Invoke-WebRequest -Uri $Url -OutFile $TargetPath -UseBasicParsing
+    $actual = (Get-FileHash -Path $TargetPath -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $Sha256) {
+        Remove-Item $TargetPath -Force
+        throw "Checksum mismatch for ${Url}: expected $Sha256, got $actual"
+    }
+}
+
+function Install-BundledPython {
+    param([string]$StageBinDir)
+
+    $workDir = Join-Path $BuildDir "python-bundle"
+    New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+    $archiveName = "cpython-$PythonVersion+$PythonReleaseTag-x86_64-pc-windows-msvc-install_only.tar.gz"
+    $archivePath = Join-Path $workDir $archiveName
+    $archiveUrl = "https://github.com/astral-sh/python-build-standalone/releases/download/$PythonReleaseTag/" + [uri]::EscapeDataString($archiveName)
+    Get-PinnedFile -Url $archiveUrl -TargetPath $archivePath -Sha256 $PythonArchiveSha256
+
+    $extractDir = Join-Path $workDir "extract"
+    if (Test-Path $extractDir) {
+        Remove-Item $extractDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $extractDir | Out-Null
+    tar -xzf $archivePath -C $extractDir
+    $sourcePython = Join-Path $extractDir "python"
+    if (-not (Test-Path (Join-Path $sourcePython "python.exe"))) {
+        throw "python.exe not found in Python runtime archive"
+    }
+
+    $targetPython = Join-Path $StageBinDir "python"
+    if (Test-Path $targetPython) {
+        Remove-Item $targetPython -Recurse -Force
+    }
+    Move-Item -Path $sourcePython -Destination $targetPython
+
+    $wheelName = "pyodbc-$PyodbcVersion-cp311-cp311-win_amd64.whl"
+    $wheelPath = Join-Path $workDir $wheelName
+    $wheelUrl = "https://files.pythonhosted.org/packages/9d/e3/1d74c1e3dd9771467907f1de5398578d1684c711256d699d9761c800b99b/$wheelName"
+    Get-PinnedFile -Url $wheelUrl -TargetPath $wheelPath -Sha256 $PyodbcWheelSha256
+
+    $pythonExe = Join-Path $targetPython "python.exe"
+    & $pythonExe -m pip install --no-index --no-cache-dir --disable-pip-version-check --no-warn-script-location $wheelPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "pip install pyodbc failed with exit code $LASTEXITCODE"
+    }
+    & $pythonExe -c "import pyodbc, sys; print('Bundled Python', sys.version.split()[0], 'pyodbc', pyodbc.version)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "bundled pyodbc import failed"
+    }
 }
 
 $CMakeArgs = @(
@@ -53,6 +131,10 @@ if (-not (Test-Path $WinDeployQt)) {
 }
 
 & $WinDeployQt --release --no-translations $ExePath
+
+if (-not $SkipPython) {
+    Install-BundledPython -StageBinDir (Join-Path $StageDir "bin")
+}
 
 if (Test-Path $ArchivePath) {
     Remove-Item $ArchivePath -Force

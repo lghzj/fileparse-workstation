@@ -93,6 +93,8 @@ GitHub Actions 会生成两个工作站包：
 
 下载 Actions artifact 后只需要解压一次，进入目录运行 `bin\netstar-workstation.exe`。如果下载得到的文件名没有 `.zip` 后缀，可手工补上 `.zip` 后再解压。
 
+`NetStarWorkstation-windows-x64` 在 `bin\python\` 内置 64 位 Python 3.11 运行时（已预装 pyodbc），本地解析不需要现场安装 Python；程序优先使用内置解释器，启动日志会打印实际使用的 Python 路径。`NetStarWorkstation-Win7-x64` 不内置 Python 运行时（P1.1 本地解析不支持 Win7）。
+
 Access 采集依赖目标工作站本机安装 ACE ODBC 驱动：
 
 - x64 工作站必须安装 `Microsoft Access Database Engine` x64 版本。

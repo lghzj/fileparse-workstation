@@ -163,6 +163,8 @@ void LocalParseManager::start() {
     }
     if (!ensurePython(&errorMessage)) {
         emit logMessage("本地解析: " + errorMessage);
+    } else {
+        emit logMessage("本地解析使用 Python: " + pythonExecutable_);
     }
 
     precheckPlugins();
@@ -248,6 +250,14 @@ bool LocalParseManager::ensureRunner(QString *errorMessage) {
 
 bool LocalParseManager::ensurePython(QString *errorMessage) {
     if (!pythonExecutable_.isEmpty()) {
+        return true;
+    }
+    // The Windows package ships a pinned runtime next to the executable, so
+    // workstations do not need a system-wide Python installation.
+    const QString bundled = QCoreApplication::applicationDirPath() + "/python/python.exe";
+    const QFileInfo bundledInfo(bundled);
+    if (bundledInfo.exists() && bundledInfo.isFile()) {
+        pythonExecutable_ = bundled;
         return true;
     }
     const QStringList candidates = {"python3", "python"};
