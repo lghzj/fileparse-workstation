@@ -58,6 +58,66 @@ function Get-PinnedFile {
     }
 }
 
+$RequiredVcRuntimeDlls = @(
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll"
+)
+
+function Resolve-VcRuntimeDir {
+    $candidates = New-Object System.Collections.Generic.List[string]
+
+    if ($env:VCToolsRedistDir) {
+        $candidates.Add((Join-Path $env:VCToolsRedistDir "x64\Microsoft.VC143.CRT"))
+    }
+
+    $vsRoots = @()
+    if ($env:ProgramFiles) {
+        $vsRoots += (Join-Path $env:ProgramFiles "Microsoft Visual Studio\2022")
+    }
+    $programFilesX86 = ${env:ProgramFiles(x86)}
+    if ($programFilesX86) {
+        $vsRoots += (Join-Path $programFilesX86 "Microsoft Visual Studio\2022")
+    }
+    foreach ($vsRoot in $vsRoots) {
+        if (-not (Test-Path $vsRoot)) {
+            continue
+        }
+        $redistDirs = Get-ChildItem -Path (Join-Path $vsRoot "*\VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { try { [version]$_.Name } catch { [version]"0.0" } } -Descending
+        foreach ($redistDir in $redistDirs) {
+            $candidates.Add((Join-Path $redistDir.FullName "x64\Microsoft.VC143.CRT"))
+        }
+    }
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path (Join-Path $candidate "vcruntime140.dll")) {
+            return $candidate
+        }
+    }
+
+    throw "VC++ 2022 x64 runtime (Microsoft.VC143.CRT) not found. Install Visual Studio 2022 Build Tools on the build machine."
+}
+
+function Copy-VcRuntimeTo {
+    param(
+        [string]$SourceDir,
+        [string]$TargetDir
+    )
+
+    New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
+    $dlls = Get-ChildItem -Path $SourceDir -Filter "*.dll" -File
+    Copy-Item -Path (Join-Path $SourceDir "*.dll") -Destination $TargetDir -Force
+
+    foreach ($name in $RequiredVcRuntimeDlls) {
+        if (-not (Test-Path (Join-Path $TargetDir $name))) {
+            throw "Required VC runtime DLL $name is missing in $TargetDir"
+        }
+    }
+
+    Write-Host "VC runtime copied from $SourceDir to ${TargetDir}: $(($dlls | ForEach-Object { $_.Name }) -join ', ')"
+}
+
 function Install-BundledPython {
     param([string]$StageBinDir)
 
@@ -132,8 +192,17 @@ if (-not (Test-Path $WinDeployQt)) {
 
 & $WinDeployQt --release --no-translations $ExePath
 
+# Deploy the x64 VC++ runtime app-locally so the package starts on Windows
+# machines that only have the 32-bit (SysWOW64) runtime installed. DLLs next
+# to the exe take precedence over System32 and do not affect other programs.
+$VcRuntimeDir = Resolve-VcRuntimeDir
+Copy-VcRuntimeTo -SourceDir $VcRuntimeDir -TargetDir (Join-Path $StageDir "bin")
+
 if (-not $SkipPython) {
     Install-BundledPython -StageBinDir (Join-Path $StageDir "bin")
+    # python.exe runs from bin/python and does not search the parent bin
+    # directory for DLLs; deploy the runtime next to it for pyodbc.
+    Copy-VcRuntimeTo -SourceDir $VcRuntimeDir -TargetDir (Join-Path $StageDir "bin/python")
 }
 
 if (Test-Path $ArchivePath) {
