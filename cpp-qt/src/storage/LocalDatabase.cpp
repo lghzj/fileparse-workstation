@@ -278,6 +278,22 @@ bool LocalDatabase::markUploadFailed(const UploadRequest &request, const QString
     return true;
 }
 
+bool LocalDatabase::resetUploadRetryCount(const UploadRequest &request, QString *errorMessage) {
+    QSqlQuery query(db_);
+    query.prepare("UPDATE upload_records SET retry_count=0, updated_at=datetime('now','+8 hours') "
+                  "WHERE device_id=? AND local_path=? AND file_size=? AND file_mtime=? "
+                  "AND batch_id IS NULL AND status='upload_failed'");
+    query.addBindValue(request.deviceId);
+    query.addBindValue(request.localPath);
+    query.addBindValue(request.fileSize);
+    query.addBindValue(request.fileMtime.toUTC().toString(Qt::ISODateWithMs));
+    if (!query.exec()) {
+        *errorMessage = query.lastError().text();
+        return false;
+    }
+    return true;
+}
+
 bool LocalDatabase::markConversionFailed(const UploadRequest &request, const QString &message, QString *errorMessage) {
     QSqlQuery updateConverting(db_);
     updateConverting.prepare("UPDATE upload_records SET file_name=?, upload_path=?, file_size=?, file_mtime=?, file_hash=COALESCE(NULLIF(?, ''), file_hash), "
@@ -1001,10 +1017,14 @@ QVector<StoredUpload> LocalDatabase::pendingLocalParseUploads(int limit, QString
                         "ORDER BY id ASC", limit, errorMessage);
 }
 
-QVector<StoredUpload> LocalDatabase::retryableUploads(int limit, QString *errorMessage) {
+QVector<StoredUpload> LocalDatabase::retryableUploads(int limit, int maxRetries, QString *errorMessage) {
     // P1.1 rows (batch_id NOT NULL) are retried by the local parse scheduler,
-    // never by the legacy /files/upload retry loop.
-    return queryUploads("WHERE status='upload_failed' AND batch_id IS NULL", "ORDER BY updated_at ASC, id ASC", limit, errorMessage);
+    // never by the legacy /files/upload retry loop. retry_count counts failed
+    // attempts including the initial upload, so allowing retries while
+    // retry_count <= maxRetries gives maxRetries automatic retries after the
+    // first failure. Exhausted rows stay failed until manually retried.
+    return queryUploads("WHERE status='upload_failed' AND batch_id IS NULL AND retry_count <= ?",
+                        "ORDER BY updated_at ASC, id ASC", limit, errorMessage, {maxRetries});
 }
 
 QVector<StoredUpload> LocalDatabase::pendingParseUploads(int limit, QString *errorMessage) {

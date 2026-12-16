@@ -48,6 +48,9 @@ void UploadManager::submitUpload(const UploadRequest &request, bool manual) {
     }
 
     QString dbError;
+    if (manual && !database_->resetUploadRetryCount(request, &dbError)) {
+        emit logMessage("reset upload retry count failed: " + dbError);
+    }
     const bool usesUploadPath = !request.uploadPath.trimmed().isEmpty() && request.uploadPath != request.localPath;
     const bool recorded = usesUploadPath
         ? database_->recordAccessDeltaUpload(request, "uploading", &dbError)
@@ -71,18 +74,19 @@ void UploadManager::retryFailedUploads() {
     reconcilePendingParseUploads();
 
     QString dbError;
-    const QVector<StoredUpload> uploads = database_->retryableUploads(5, &dbError);
+    const QVector<StoredUpload> uploads = database_->retryableUploads(5, maxRetries_, &dbError);
     if (!dbError.isEmpty()) {
         emit logMessage("load retry uploads failed: " + dbError);
         return;
     }
 
     for (const StoredUpload &upload : uploads) {
-        if (upload.retryCount >= maxRetries_) {
-            emit logMessage(QString("retry limit reached for %1 retry=%2").arg(upload.request.fileName).arg(upload.retryCount));
+        if (upload.retryCount > maxRetries_) {
             continue;
         }
-        emit logMessage(QString("retrying upload %1 retry=%2").arg(upload.request.fileName).arg(upload.retryCount));
+        emit logMessage(QString("retrying upload %1 retry=%2")
+                            .arg(upload.request.fileName)
+                            .arg(upload.retryCount));
         submitUpload(upload.request);
     }
 }

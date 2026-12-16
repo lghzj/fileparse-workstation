@@ -34,6 +34,9 @@ private:
     ApiClient *apiClient_ = nullptr;
     LocalDatabase *database_ = nullptr;
     QTimer retryTimer_;
-    int maxRetries_ = 10;
+    // Maximum automatic retries after the initial upload attempt
+    // (initial attempt + maxRetries_ retries). Once exhausted, records stay
+    // failed until an operator retries them manually.
+    int maxRetries_ = 3;
     bool uploadsEnabled_ = false;
 };
